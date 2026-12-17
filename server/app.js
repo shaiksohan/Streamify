@@ -1,5 +1,6 @@
 import express from 'express';
 import cors from 'cors';
+import crypto from 'crypto';
 import authRoutes from './routes/authRoutes.js';
 import { sanitizeUser } from './controllers/authController.js';
 import {
@@ -373,6 +374,31 @@ app.post('/api/subscriptions/apply-coupon', async (req, res) => {
   }
 });
 
+const getPaymentSecret = () => process.env.JWT_SECRET || 'streamify_dev_secret';
+
+const signPayment = (transactionId, userId, plan, amount) =>
+  crypto
+    .createHmac('sha256', getPaymentSecret())
+    .update(`${transactionId}:${userId}:${plan}:${amount}`)
+    .digest('hex');
+
+export async function syncSubscriptionExpiry(user) {
+  if (!user || !user.subscription) return user;
+  const now = new Date();
+  const exp = user.subscription.trialEndsAt || user.subscription.expiresAt;
+  if (
+    user.subscription.status === 'active' &&
+    exp &&
+    new Date(exp) < now
+  ) {
+    user.subscription.status = 'expired';
+    if (!useMemoryStore && typeof user.save === 'function') {
+      await user.save();
+    }
+  }
+  return user;
+}
+
 app.post('/api/subscriptions/checkout', authMiddleware, async (req, res) => {
   try {
     const { plan, couponCode, method } = req.body;
@@ -381,6 +407,7 @@ app.post('/api/subscriptions/checkout', authMiddleware, async (req, res) => {
     }
     const user = await getUserByEmail(req.userPayload.email);
     if (!user) return res.status(404).json({ message: 'User not found' });
+    await syncSubscriptionExpiry(user);
 
     let amount = PLAN_PRICES[plan];
     let appliedCode = null;
@@ -395,35 +422,95 @@ app.post('/api/subscriptions/checkout', authMiddleware, async (req, res) => {
       }
     }
 
-    const txnId = `TXN-${Date.now().toString(36).toUpperCase()}`;
+    const transactionId = `TXN-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const isTrial = plan === 'trial';
+    const now = Date.now();
+    const trialEndsAt = isTrial ? new Date(now + 7 * 24 * 60 * 60 * 1000) : null;
+    const expiresAt = new Date(now + (isTrial ? 7 : 30) * 24 * 60 * 60 * 1000);
+    const signature = signPayment(transactionId, user._id.toString(), plan, amount);
+
     const paymentRecord = {
-      txnId,
+      txnId: transactionId,
+      transactionId,
       userId: user._id.toString(),
       userEmail: user.email,
       plan,
       amount,
+      currency: 'INR',
       couponCode: appliedCode,
       method: method || 'UPI',
-      status: 'verified',
+      signature,
+      status: 'pending',
+      isTrial,
+      trialEndsAt,
+      expiresAt,
       createdAt: new Date().toISOString(),
-    };
-
-    user.subscription = {
-      plan,
-      status: 'active',
-      expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
     };
 
     if (useMemoryStore) {
       memoryPayments.unshift(paymentRecord);
     } else {
       await Payment.create(paymentRecord);
+    }
+
+    return res.json({
+      payment: paymentRecord,
+      transactionId,
+      signature,
+      user: sanitizeUser(user),
+    });
+  } catch (err) {
+    return res.status(500).json({ message: 'Checkout failed', error: err.message });
+  }
+});
+
+app.post('/api/subscriptions/verify', authMiddleware, async (req, res) => {
+  try {
+    const { transactionId, signature } = req.body;
+    if (!transactionId || !signature) {
+      return res.status(400).json({ message: 'transactionId and signature are required' });
+    }
+    const user = await getUserByEmail(req.userPayload.email);
+    if (!user) return res.status(404).json({ message: 'User not found' });
+
+    const payment = useMemoryStore
+      ? memoryPayments.find((p) => (p.transactionId || p.txnId) === transactionId)
+      : await Payment.findOne({ $or: [{ transactionId }, { txnId: transactionId }] });
+
+    if (!payment) {
+      return res.status(404).json({ message: 'Payment record not found' });
+    }
+
+    const expectedSig = signPayment(
+      transactionId,
+      payment.userId.toString(),
+      payment.plan,
+      payment.amount
+    );
+    const sigBuf = Buffer.from(String(signature), 'utf8');
+    const expBuf = Buffer.from(expectedSig, 'utf8');
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      payment.status = 'failed';
+      if (!useMemoryStore) await payment.save();
+      return res.status(400).json({ message: 'Invalid payment signature' });
+    }
+
+    payment.status = 'verified';
+    user.subscription = {
+      plan: payment.plan,
+      status: 'active',
+      trialEndsAt: payment.trialEndsAt || null,
+      expiresAt: payment.expiresAt || new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+    };
+
+    if (!useMemoryStore) {
+      await payment.save();
       await user.save();
     }
 
-    return res.json({ payment: paymentRecord, user: sanitizeUser(user) });
+    return res.json({ payment, user: sanitizeUser(user) });
   } catch (err) {
-    return res.status(500).json({ message: 'Checkout failed', error: err.message });
+    return res.status(500).json({ message: 'Payment verification failed', error: err.message });
   }
 });
 
@@ -547,6 +634,59 @@ app.delete('/api/admin/reviews/:movieId/:reviewId', authMiddleware, adminMiddlew
     await Movie.findByIdAndUpdate(movieId, { $pull: { reviews: { _id: reviewId } } });
   }
   res.json({ deleted: reviewId });
+});
+
+app.get('/api/admin/users', authMiddleware, adminMiddleware, async (req, res) => {
+  const rawUsers = useMemoryStore
+    ? Array.from(memoryUsers.values())
+    : await User.find({}).select('-password').lean();
+  const users = rawUsers.map((u) => ({
+    _id: u._id,
+    name: u.name,
+    email: u.email,
+    role: u.role,
+    subscription: u.subscription,
+    profileCount: Array.isArray(u.profiles) ? u.profiles.length : 0,
+  }));
+  res.json({ users });
+});
+
+app.patch('/api/admin/users/:id/role', authMiddleware, adminMiddleware, async (req, res) => {
+  const { id } = req.params;
+  const { role } = req.body;
+  if (!['user', 'member', 'admin'].includes(role)) {
+    return res.status(400).json({ message: 'Invalid role' });
+  }
+  if (req.userPayload.id === id && role !== 'admin') {
+    return res.status(400).json({ message: 'Admins cannot demote themselves' });
+  }
+
+  if (useMemoryStore) {
+    const target = Array.from(memoryUsers.values()).find((u) => u._id.toString() === id);
+    if (!target) return res.status(404).json({ message: 'User not found' });
+    target.role = role;
+    return res.json({ user: sanitizeUser(target) });
+  }
+
+  const target = await User.findByIdAndUpdate(id, { role }, { new: true }).select('-password');
+  if (!target) return res.status(404).json({ message: 'User not found' });
+  return res.json({ user: sanitizeUser(target) });
+});
+
+app.get('/api/admin/payments', authMiddleware, adminMiddleware, async (req, res) => {
+  const payments = useMemoryStore
+    ? [...memoryPayments]
+    : await Payment.find({}).sort({ createdAt: -1 }).lean();
+  const users = useMemoryStore
+    ? Array.from(memoryUsers.values())
+    : await User.find({}).select('name email').lean();
+  const userMap = new Map(users.map((u) => [u._id.toString(), { name: u.name, email: u.email }]));
+
+  const enriched = payments.map((p) => ({
+    ...p,
+    user: userMap.get(String(p.userId)) || { name: 'Unknown', email: p.userEmail || '' },
+  }));
+  res.json({ payments: enriched });
 });
 
 // Error Handling Middlewares

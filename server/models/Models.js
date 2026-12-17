@@ -90,13 +90,19 @@ const couponSchema = new mongoose.Schema(
 const paymentSchema = new mongoose.Schema(
   {
     txnId: { type: String, required: true, unique: true },
+    transactionId: { type: String, index: true },
     userId: { type: String, required: true },
     userEmail: { type: String, required: true },
     plan: { type: String, required: true },
     amount: { type: Number, required: true },
+    currency: { type: String, default: 'INR' },
     couponCode: { type: String, default: null },
     method: { type: String, required: true },
-    status: { type: String, default: 'verified' },
+    signature: { type: String, default: null },
+    status: { type: String, enum: ['pending', 'verified', 'failed'], default: 'pending' },
+    isTrial: { type: Boolean, default: false },
+    trialEndsAt: { type: Date, default: null },
+    expiresAt: { type: Date, default: null },
   },
   { timestamps: true }
 );

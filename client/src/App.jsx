@@ -7,6 +7,7 @@ import { Navbar } from './components/NavbarAndHero';
 import { HomePage, MarvelHubPage, IndianCinemaPage, KidsZonePage } from './pages/HomeAndMarvel';
 import { AdminDashboardPage, PlansPage } from './pages/AdminAndPlans';
 import NotFound from './pages/NotFound';
+import ProtectedRoute from './components/ProtectedRoute';
 import { MovieDetailModal, AuthModal, TheaterPlayerModal } from './components/ModalsAndPlayer';
 import { ProfileGateModal } from './components/ProfileGate';
 
@@ -378,7 +379,14 @@ export default function App() {
             <Route path="/indian" element={<IndianCinemaPage />} />
             <Route path="/kids" element={<KidsZonePage />} />
             <Route path="/plans" element={<PlansPage />} />
-            <Route path="/admin" element={<AdminDashboardPage />} />
+            <Route
+              path="/admin"
+              element={
+                <ProtectedRoute adminOnly>
+                  <AdminDashboardPage />
+                </ProtectedRoute>
+              }
+            />
             <Route path="*" element={<NotFound />} />
           </Routes>
         </main>

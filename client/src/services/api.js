@@ -34,4 +34,9 @@ api.interceptors.response.use(
   }
 );
 
+export const getAdminUsers = () => api.get('/admin/users');
+export const updateUserRole = (id, role) => api.patch(`/admin/users/${id}/role`, { role });
+export const getAdminPayments = () => api.get('/admin/payments');
+export const verifySubscriptionPayment = (payload) => api.post('/subscriptions/verify', payload);
+
 export default api;

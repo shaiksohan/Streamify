@@ -79,7 +79,7 @@ export function PlansPage() {
     }
     setProcessing(true);
     try {
-      const res = await axios.post(
+      const checkoutRes = await axios.post(
         '/api/subscriptions/checkout',
         {
           plan: selectedPlan.id,
@@ -88,9 +88,17 @@ export function PlansPage() {
         },
         { headers: { Authorization: `Bearer ${token}` } }
       );
-      setUser(res.data.user);
-      setReceipt(res.data.payment);
-      addToast(`Subscribed to ${selectedPlan.name}!`);
+      const verifyRes = await axios.post(
+        '/api/subscriptions/verify',
+        {
+          transactionId: checkoutRes.data.transactionId,
+          signature: checkoutRes.data.signature,
+        },
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      setUser(verifyRes.data.user);
+      setReceipt(verifyRes.data.payment);
+      addToast(`Verified & subscribed to ${selectedPlan.name}!`);
     } catch (err) {
       addToast(err.response?.data?.message || 'Payment verification failed', 'error');
     } finally {
